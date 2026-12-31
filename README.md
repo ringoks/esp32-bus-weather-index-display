@@ -12,7 +12,7 @@ Swipe left/right, or tap the left/right half of the screen, to change
 page. Dots at the bottom show the current page, and after 60 seconds
 with no touch it returns to page 1 automatically.
 
-![Page 1: Chinese lunar calendar and weather](docs/page1-preview.png)
+![Page 1: Chinese lunar calendar and weather](docs/page1-preview.svg)
 
 *Page 1 preview (sample weather values).*
 
