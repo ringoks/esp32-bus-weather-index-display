@@ -1,31 +1,33 @@
-// ESP32 Bus / Weather / Index Display (v6)
-// 3 swipeable pages for Waveshare ESP32-S3-Touch-AMOLED-2.16.
-// Page 1 (default): Chinese lunar calendar page (no clock) - lunar
-//   date with 初一/十五 highlighted, festival today, current/next
-//   solar term, plus Hong Kong Observatory weather (station set in
-//   config.h) with a drawn sun/cloud/rain/thunder/fog icon, Chinese
-//   condition text, temperature, humidity, tomorrow forecast and
-//   warning if any. Lunar conversion is offline on-device
-//   (1900-2100 table); solar terms use the standard approximate
-//   formula (rare years can be off by one day). Chinese glyphs are
-//   a subset bitmap font (include/cn_font.h, only the characters
-//   page 1 uses).
-// Page 2: KMB / green minibus departures (routes set in routes.h)
-// Page 3: stock / index quotes (symbols set in stocks.h)
-// Burn-in protection (auto dim/off, touch+motion wake, pixel shift,
-// night mode; settings in config.h). Night wake shows the dim lunar
-// page. Time is used internally for night mode and the date, it is
-// just not displayed on page 1.
-// Software rotation+mirror (CO5300 MADCTL cannot rotate 90 deg):
-// pages render into a canvas, then a mirror/rotate transform
+// ESP32 bus/weather/index display v7.3.1: physical KEY button (GPIO18) changes page;
+// touch is only for in-page functions (EDIT/chips/keypad/wake).
+// v7.2: power saving (screen-off light sleep, touch
+// INT GPIO11 + timer wake, 80MHz downclock dim/off; config.h switches).
+// v7: stock page = on-device code entry (NVS), Yahoo
+// intraday chart (1m, poll 20s while page visible), optional Finnhub
+// real-time overlay for US symbols (off unless key set in config.h).
+// v6: page 1 Chinese lunar calendar + weather icons (no clock).
+// v5: burn-in protection (auto dim/off, touch+motion
+// wake, pixel shift, night mode; settings in config.h).
+// v4: 3 swipeable pages for Waveshare ESP32-S3-Touch-AMOLED-2.16
+// v3: software rotation+mirror (CO5300 MADCTL cannot rotate 90 deg;
+// setRotation(1) in v2 only flipped an axis, giving rotated+mirrored
+// text). Pages render into a canvas, then a mirror/rotate transform
 // (DISPLAY_ROTATION / DISPLAY_MIRROR in config.h) is applied while
-// blitting to the panel. Smooth U8g2 fonts.
+// blitting to the panel. Smooth U8g2 fonts instead of scaled bitmap font.
+// Page 1 (default): Chinese lunar date/festival/solar term + HKO weather
+//   (station set in config.h), weather icon, clock
+// Page 2: KMB / green minibus departures (routes in routes.h)
+// Page 3: selected stock/index, intraday chart, EDIT keypad
 // Touch: CST9220 via SensorLib (SDA15 SCL14 RST40 INT11, Waveshare docs).
-// Swipe left/right or tap left/right half to change page; auto-return
-// to page 1 after 60s idle.
-// Each page's data is cached for 60s. Switching page redraws instantly
-// from cache; a stale page fetches in a background FreeRTOS task
-// (core 0) so touch polling is never blocked by HTTPS.
+// Page change: short-press the physical KEY button (GPIO18, the
+// custom-function button; NOT PWR, NOT BOOT). Touch never changes
+// page (small screen, finger misses) - it only operates EDIT/chips/
+// keypad and wakes the screen. Auto-return to page 1 after 60s on
+// the bus page.
+// v4 swipe fix: page data is cached (weather: HKO slots, see
+// weatherStale(); bus 60s; stock 20s). Switching page
+// redraws instantly from cache; a stale page fetches in a background
+// FreeRTOS task (core 0) so touch polling is never blocked by HTTPS.
 // Inactive pages stay suspended: no fetches until switched to.
 #include <Arduino.h>
 #include <WiFi.h>
@@ -39,6 +41,10 @@
 #include <TouchDrv.hpp>
 #include <SensorQMI8658.hpp>
 #include <time.h>
+#include <Preferences.h>
+#include <WebSocketsClient.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include "config.h"
 #include "routes.h"
 #include "stocks.h"
@@ -74,6 +80,18 @@ enum ScreenState { SCR_ON, SCR_DIM, SCR_OFF };
 ScreenState screenState = SCR_ON;
 unsigned long lastActivityMs = 0; // last touch / motion wake
 bool wakeSwallowTouch = false;    // first tap wakes only, no page change
+unsigned long wakeSwallowUntilMs = 0; // swallow expires (finger may lift early)
+bool offDueNight = false;         // screen off because night mode
+int cpuNormalMhz = 240;
+bool cpuDown = false;
+void cpuRestore() {
+  if (cpuDown) { setCpuFrequencyMhz(cpuNormalMhz); cpuDown = false; }
+}
+void cpuDownclock() {
+#if POWER_SAVE_DOWNCLOCK
+  if (!cpuDown && setCpuFrequencyMhz(80)) cpuDown = true; // Wi-Fi min
+#endif
+}
 int shiftStep = 0;
 unsigned long lastShiftMs = 0;
 float imuBase[3] = {0, 0, 0};
@@ -90,18 +108,23 @@ bool isNight() {
   return h >= NIGHT_START_HOUR || h < NIGHT_END_HOUR;
 }
 void setBrightnessPct(int pct) {
-  if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
   gfx->setBrightness((uint8_t)(pct * 255 / 100)); // CO5300 cmd 0x51
 }
 void screenOff() {
   if (screenState == SCR_OFF) return;
   screenState = SCR_OFF;
+  offDueNight = isNight();
   gfx->displayOff();
+  cpuDownclock();
   Serial.println("Screen off (burn-in protection)");
 }
 void draw(); // fwd
 void requestFetchIfStale(int pg); // fwd
 void wakeScreen(const char *why) {
+  cpuRestore();
+  offDueNight = false;
   lastActivityMs = millis();
   bool wasOff = screenState == SCR_OFF;
   if (isNight()) {
@@ -121,19 +144,107 @@ void wakeScreen(const char *why) {
 
 
 unsigned long lastTouchMs = 0;
+
+extern bool editing; // defined with stock state below
+// ---- v7.3 physical page button ----
+// Waveshare docs: three keys - BOOT GPIO0 (download mode if held at
+// reset), KEY GPIO18 (custom function, pulled up, active low), PWR
+// (AXP2101 power key, mirrored GPIO16; long press powers off).
+// Only GPIO18 is safe as a normal runtime button, so it changes
+// page. Short press = next page; keypad open = cancel keypad;
+// screen off = wake only (that press is swallowed until release).
+bool btnRawDown = false, btnStableDown = false, btnSwallow = false;
+unsigned long btnRawSinceMs = 0;
+bool pageButtonDown() {
+#if PAGE_BUTTON_ENABLE
+  int v = digitalRead(PAGE_BUTTON_GPIO);
+  return PAGE_BUTTON_ACTIVE_LOW ? (v == LOW) : (v == HIGH);
+#else
+  return false;
+#endif
+}
+void pageButtonInit() {
+#if PAGE_BUTTON_ENABLE
+  pinMode(PAGE_BUTTON_GPIO, INPUT_PULLUP);
+  btnRawDown = btnStableDown = pageButtonDown();
+  btnSwallow = btnStableDown; // held at boot: ignore until released
+  btnRawSinceMs = millis();
+#endif
+}
+// Call every loop pass. Fires once per press (debounced, no repeat
+// on long press, no fire on release bounce).
+void pageButtonPoll() {
+#if PAGE_BUTTON_ENABLE
+  bool down = pageButtonDown();
+  unsigned long now = millis();
+  if (down != btnRawDown) { btnRawDown = down; btnRawSinceMs = now; }
+  if (down == btnStableDown) return;
+  if (now - btnRawSinceMs < PAGE_BUTTON_DEBOUNCE_MS) return;
+  btnStableDown = down;
+  if (!down) { btnSwallow = false; return; } // release
+  if (btnSwallow) return;                    // wake/boot press
+  lastActivityMs = now; lastTouchMs = now;
+  if (screenState == SCR_OFF) {              // wake only
+    btnSwallow = true;
+    wakeScreen("button");
+    return;
+  }
+  if (isNight()) return; // night: dim lunar page only, timer reset
+  if (screenState == SCR_DIM) wakeScreen("button");
+  if (page == 2 && editing) {                // cancel keypad
+    editing = false;
+    draw();
+    return;
+  }
+  page = (page + 1) % 3;                     // next page
+  draw();                                    // instant, from cache
+  requestFetchIfStale(page);
+#endif
+}
 String statusMsg = "Starting...";
 
 // ---- cached page data (60s cache, background fetch) ----
-#define CACHE_MS 60000UL
+#define CACHE_MS ((unsigned long)BUS_REFRESH_SEC * 1000UL) // bus page
 struct WeatherData {
   float temp = -999; int hum = -1; int icon = 0;
   String warn = ""; int fcIcon = 0; int fcMin = 0, fcMax = 0; bool fcOk = false; bool ok = false;
 };
 WeatherData wx;
 char routeTimes[5][3][6]; bool routeOk[5] = {false,false,false,false,false};
-float idxPrice[3] = {0,0,0}, idxPct[3] = {0,0,0};
-bool idxOk[3] = {false,false,false};
+// ---- v7 stock page state ----
+// Symbol list: defaults from stocks.h, user edits saved to NVS.
+// Symbols stored in display form (e.g. ^IXIC, 0700.HK, SOXL);
+// URL-encoded only when building the Yahoo URL.
+#define MAX_SYMBOLS 6
+#define SYM_LEN 16
+char symList[MAX_SYMBOLS][SYM_LEN];
+int symCount = 0;
+int symSel = 0;
+struct StockData {
+  bool ok = false;
+  char symbol[SYM_LEN] = "";
+  float price = 0, prevClose = 0, pct = 0;
+  long quoteTime = 0;          // epoch seconds, Yahoo regularMarketTime
+  char currency[8] = "";
+  float series[400];
+  int n = 0;
+  float lo = 0, hi = 0;
+};
+StockData stock;
+unsigned long stockBackoffMs = (unsigned long)STOCK_REFRESH_SEC * 1000UL; // grows on HTTP errors/429
+bool editing = false;                 // keypad open on stock page
+char editBuf[SYM_LEN] = "";
+// Finnhub overlay (optional, off unless key set in config.h)
+WebSocketsClient finnhubWs;
+bool finnhubStarted = false, finnhubConnected = false;
+char finnhubSub[SYM_LEN] = "";        // currently subscribed symbol
+float rtPrice = 0;                    // last Finnhub trade price
+char rtSymbol[SYM_LEN] = "";
+unsigned long rtAtMs = 0, rtDrawnMs = 0;
+unsigned long finnhubRetryAt = 0;
+unsigned long finnhubBackoffMs = 5000;
 unsigned long pageFetchedAt[3] = {0,0,0}; // last fetch attempt, millis
+time_t wxFetchedEpoch = 0; // last successful weather fetch (wall clock)
 bool pageHasData[3] = {false,false,false};
 bool pageFetching[3] = {false,false,false};
 String pageUpdated[3] = {"--:--", "--:--", "--:--"};
@@ -142,15 +253,98 @@ TaskHandle_t fetchTaskHandle = nullptr;
 volatile int requestedPage = -1;
 volatile int fetchDonePage = -1;
 volatile bool fetchDoneDirty = false;
+
+// ---- v7.2 power saving ----
+bool anyFetchBusy() {
+  return requestedPage >= 0 || pageFetching[0] || pageFetching[1] ||
+         pageFetching[2];
+}
+unsigned long lastWifiReconnectMs = 0;
+void ensureWifiAfterSleep() {
+  if (WiFi.status() == WL_CONNECTED) {
+#if WIFI_MODEM_SLEEP
+    WiFi.setSleep(true);
+#endif
+    return;
+  }
+  // Throttle reconnect attempts; never block sleep loop for long.
+  if (millis() - lastWifiReconnectMs < 30000) return;
+  lastWifiReconnectMs = millis();
+  Serial.println("WiFi lost in sleep, reconnecting");
+  WiFi.reconnect();
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 3000)
+    delay(100);
+#if WIFI_MODEM_SLEEP
+  if (WiFi.status() == WL_CONNECTED) WiFi.setSleep(true);
+#endif
+}
+// Enter light sleep while screen off. Wake: touch INT GPIO11
+// (active low, Waveshare docs: INPUT_PULLUP + FALLING) or timer.
+// Returns true if it slept (caller then runs one normal loop pass
+// for IMU/night checks before sleeping again).
+bool powerLightSleep() {
+#if POWER_SAVE_LIGHT_SLEEP
+  if (screenState != SCR_OFF || editing || anyFetchBusy() ||
+      finnhubStarted)
+    return false;
+  if (millis() < (unsigned long)POWER_SAVE_BOOT_GRACE_SEC * 1000UL)
+    return false; // grace after boot: flashing / serial monitor
+  pinMode(TP_INT, INPUT_PULLUP);
+  if (digitalRead(TP_INT) == LOW) return false; // finger already down
+#if PAGE_BUTTON_ENABLE
+  if (pageButtonDown()) return false; // button already held
+#endif
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup(
+      (uint64_t)POWER_SAVE_WAKE_MS * 1000ULL);
+  gpio_wakeup_enable((gpio_num_t)TP_INT, GPIO_INTR_LOW_LEVEL);
+#if PAGE_BUTTON_ENABLE
+  gpio_wakeup_enable((gpio_num_t)PAGE_BUTTON_GPIO,
+                     PAGE_BUTTON_ACTIVE_LOW ? GPIO_INTR_LOW_LEVEL
+                                            : GPIO_INTR_HIGH_LEVEL);
+#endif
+  esp_sleep_enable_gpio_wakeup();
+  Serial.flush();
+  esp_light_sleep_start();
+  gpio_wakeup_disable((gpio_num_t)TP_INT);
+#if PAGE_BUTTON_ENABLE
+  gpio_wakeup_disable((gpio_num_t)PAGE_BUTTON_GPIO);
+#endif
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  ensureWifiAfterSleep();
+  if (cause == ESP_SLEEP_WAKEUP_GPIO && pageButtonDown() &&
+      digitalRead(TP_INT) != LOW) {
+    // Button wake: wake only, swallow this press until release so
+    // it does not also change page. Next press changes page.
+    btnSwallow = true;
+    btnRawDown = btnStableDown = true;
+    btnRawSinceMs = millis();
+    wakeScreen("button");
+  } else if (cause == ESP_SLEEP_WAKEUP_GPIO || digitalRead(TP_INT) == LOW) {
+    // Touch wake: wake only, swallow this touch (no page change).
+    wakeSwallowTouch = true;
+    wakeSwallowUntilMs = millis() + 2000;
+    wakeScreen("touch");
+  } else if (offDueNight && !isNight()) {
+    wakeScreen("morning"); // night mode ended while asleep
+  }
+  return true;
+#else
+  return false;
+#endif
+}
 // Page 3 symbols come from include/stocks.h (label/symbol/decimals).
 
+int lastHttpCode = 0;
 String httpGet(const char *url) {
   WiFiClientSecure client; client.setInsecure();
   HTTPClient http; http.setTimeout(8000);
   http.begin(client, url);
   http.addHeader("User-Agent", "Mozilla/5.0");
   String body;
-  if (http.GET() == 200) body = http.getString();
+  lastHttpCode = http.GET();
+  if (lastHttpCode == 200) body = http.getString();
   http.end();
   return body;
 }
@@ -182,10 +376,12 @@ bool fetchWeather(WeatherData &out) {
   if (!body.isEmpty()) {
     JsonDocument doc;
     if (!deserializeJson(doc, body)) {
-      for (JsonObject e : doc["temperature"]["data"].as<JsonArray>()) {
+      JsonArray temps = doc["temperature"]["data"].as<JsonArray>();
+      for (JsonObject e : temps) {
         if (strcmp(e["place"] | "", HKO_STATION_NAME) == 0) out.temp = e["value"] | -999.0f;
       }
-      for (JsonObject e : doc["humidity"]["data"].as<JsonArray>()) out.hum = e["value"] | -1;
+      JsonArray hums = doc["humidity"]["data"].as<JsonArray>();
+      for (JsonObject e : hums) out.hum = e["value"] | -1;
       out.icon = doc["icon"][0] | 0;
       out.warn = doc["warningMessage"] | "";
       out.ok = out.temp > -900;
@@ -247,21 +443,188 @@ bool fetchRoute(int idx, char times[3][6], bool &okOut) {
   return true;
 }
 
-bool fetchIndex(int i, float &price, float &pct) {
-  char url[160];
+
+// ---- v7 symbols: defaults from stocks.h, edits in NVS ----
+void decodeSymbol(const char *in, char *out) { // %5E -> ^
+  int j = 0;
+  for (int i = 0; in[i] && j < SYM_LEN - 1; i++) {
+    if (in[i] == '%' && in[i+1] == '5' && (in[i+2] == 'E' || in[i+2] == 'e')) {
+      out[j++] = '^'; i += 2;
+    } else out[j++] = in[i];
+  }
+  out[j] = 0;
+}
+void encodeSymbol(const char *in, char *out, size_t outLen) { // ^ -> %5E
+  size_t j = 0;
+  for (int i = 0; in[i] && j + 4 < outLen; i++) {
+    if (in[i] == '^') { memcpy(out + j, "%5E", 3); j += 3; }
+    else out[j++] = in[i];
+  }
+  out[j] = 0;
+}
+void loadSymbols() {
+  Preferences prefs;
+  prefs.begin("stocks", true);
+  symCount = prefs.getInt("count", 0);
+  if (symCount > 0 && symCount <= MAX_SYMBOLS) {
+    for (int i = 0; i < symCount; i++) {
+      char key[16]; snprintf(key, sizeof(key), "sym%d", i);
+      String v = prefs.getString(key, "");
+      strncpy(symList[i], v.c_str(), SYM_LEN - 1);
+      symList[i][SYM_LEN - 1] = 0;
+    }
+    symSel = prefs.getInt("sel", 0);
+    if (symSel < 0 || symSel >= symCount) symSel = 0;
+  } else {
+    symCount = 0;
+    for (int i = 0; i < STOCK_COUNT && i < MAX_SYMBOLS; i++)
+      decodeSymbol(STOCK_DEFS[i].symbol, symList[symCount++]);
+    symSel = symCount > 0 ? symCount - 1 : 0; // default select last (SOXL)
+  }
+  prefs.end();
+}
+void saveSymbols() {
+  Preferences prefs;
+  prefs.begin("stocks", false);
+  prefs.putInt("count", symCount);
+  prefs.putInt("sel", symSel);
+  for (int i = 0; i < symCount; i++) {
+    char key[16]; snprintf(key, sizeof(key), "sym%d", i);
+    prefs.putString(key, symList[i]);
+  }
+  prefs.end();
+}
+bool isUsSymbol(const char *sym) { // plain ticker, no dot/caret: Finnhub US
+  if (!sym[0]) return false;
+  for (int i = 0; sym[i]; i++)
+    if (sym[i] == '.' || sym[i] == '^' || sym[i] == '=') return false;
+  return true;
+}
+
+// Yahoo intraday chart: one call = series + price/prevClose/quote time.
+// interval=1m range=1d (SOXL ~36KB/391 pts probed 2026-12-31;
+// 0700.HK ~14KB with nulls in close[] -- skipped, last value carried).
+bool fetchStock(const char *symbol, StockData &out) {
+  char enc[SYM_LEN * 3];
+  encodeSymbol(symbol, enc, sizeof(enc));
+  char url[192];
   snprintf(url, sizeof(url),
-           "https://query1.finance.yahoo.com/v8/finance/chart/%s?interval=1d&range=1d",
-           STOCK_DEFS[i].symbol);
+           "https://query1.finance.yahoo.com/v8/finance/chart/%s"
+           "?interval=1m&range=1d&includePrePost=false", enc);
   String body = httpGet(url);
   if (body.isEmpty()) return false;
+  // Filter keeps only meta + close series: small parse memory.
+  JsonDocument filter;
+  JsonObject fr = filter["chart"]["result"][0].to<JsonObject>();
+  fr["meta"] = true;
+  fr["indicators"]["quote"][0]["close"] = true;
   JsonDocument doc;
-  if (deserializeJson(doc, body)) return false;
-  JsonObject meta = doc["chart"]["result"][0]["meta"];
+  if (deserializeJson(doc, body, DeserializationOption::Filter(filter)))
+    return false;
+  JsonObject result = doc["chart"]["result"][0];
+  JsonObject meta = result["meta"];
   if (meta.isNull()) return false;
-  price = meta["regularMarketPrice"] | 0.0f;
-  float prev = meta["chartPreviousClose"] | 0.0f;
-  pct = meta["regularMarketChangePercent"] | (prev > 0 ? (price-prev)/prev*100.0f : 0.0f);
-  return price > 0;
+  float price = meta["regularMarketPrice"] | 0.0f;
+  if (price <= 0) return false;
+  out = StockData();
+  strncpy(out.symbol, symbol, SYM_LEN - 1);
+  out.price = price;
+  out.prevClose = meta["previousClose"] | (meta["chartPreviousClose"] | 0.0f);
+  out.pct = out.prevClose > 0 ? (price - out.prevClose) / out.prevClose * 100.0f : 0;
+  out.quoteTime = meta["regularMarketTime"] | 0L;
+  strncpy(out.currency, meta["currency"] | "", sizeof(out.currency) - 1);
+  JsonArray closes = result["indicators"]["quote"][0]["close"].as<JsonArray>();
+  float last = 0;
+  for (JsonVariant v : closes) {
+    if (out.n >= 400) break;
+    if (!v.isNull()) last = v.as<float>();
+    if (last > 0) out.series[out.n++] = last; // carry over null gaps
+  }
+  if (out.n > 0) {
+    out.lo = out.hi = out.series[0];
+    for (int i = 1; i < out.n; i++) {
+      if (out.series[i] < out.lo) out.lo = out.series[i];
+      if (out.series[i] > out.hi) out.hi = out.series[i];
+    }
+  }
+  out.ok = true;
+  return true;
+}
+
+// ---- Finnhub real-time overlay (optional; config.h) ----
+// Protocol: wss://ws.finnhub.io?token=KEY, send
+// {"type":"subscribe","symbol":"SOXL"}, receive
+// {"type":"trade","data":[{"s":"SOXL","p":35.5,"t":...},...]}.
+bool finnhubEnabled() {
+  return FINNHUB_ENABLE && strlen(FINNHUB_API_KEY) > 0;
+}
+void finnhubSend(const char *type, const char *symbol) {
+  char msg[64];
+  snprintf(msg, sizeof(msg), "{\"type\":\"%s\",\"symbol\":\"%s\"}",
+           type, symbol);
+  finnhubWs.sendTXT(msg);
+}
+void finnhubEvent(WStype_t type, uint8_t *payload, size_t length) {
+  if (type == WStype_CONNECTED) {
+    finnhubConnected = true;
+    finnhubBackoffMs = 5000;
+    Serial.println("Finnhub connected");
+    if (finnhubSub[0]) finnhubSend("subscribe", finnhubSub);
+  } else if (type == WStype_DISCONNECTED) {
+    finnhubConnected = false;
+    finnhubStarted = false;
+    finnhubRetryAt = millis() + finnhubBackoffMs;
+    if (finnhubBackoffMs < 120000) finnhubBackoffMs *= 2;
+    Serial.println("Finnhub disconnected, will retry");
+  } else if (type == WStype_TEXT) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length)) return;
+    if (strcmp(doc["type"] | "", "trade") != 0) return;
+    JsonArray data = doc["data"].as<JsonArray>();
+    for (JsonObject tr : data) {
+      const char *sym = tr["s"] | "";
+      float p = tr["p"] | 0.0f;
+      if (p > 0 && strcmp(sym, symList[symSel]) == 0) {
+        rtPrice = p;
+        strncpy(rtSymbol, sym, SYM_LEN - 1);
+        rtAtMs = millis();
+      }
+    }
+  }
+}
+// Called from loop(): connect only while stock page visible, screen
+// on, feature enabled, selected symbol is a plain US ticker.
+void finnhubService() {
+  bool want = finnhubEnabled() && page == 2 && !editing &&
+              screenState != SCR_OFF && WiFi.status() == WL_CONNECTED &&
+              isUsSymbol(symList[symSel]);
+  if (!want) {
+    if (finnhubStarted) {
+      finnhubWs.disconnect();
+      finnhubStarted = false;
+      finnhubConnected = false;
+      finnhubSub[0] = 0;
+    }
+    return;
+  }
+  if (!finnhubStarted && millis() >= finnhubRetryAt) {
+    char path[96];
+    snprintf(path, sizeof(path), "/?token=%s", FINNHUB_API_KEY);
+    finnhubWs.beginSSL("ws.finnhub.io", 443, path);
+    finnhubWs.onEvent(finnhubEvent);
+    finnhubWs.setReconnectInterval(0); // manual backoff above
+    finnhubStarted = true;
+    strncpy(finnhubSub, symList[symSel], SYM_LEN - 1);
+  }
+  if (finnhubStarted) {
+    finnhubWs.loop();
+    if (finnhubConnected && strcmp(finnhubSub, symList[symSel]) != 0) {
+      if (finnhubSub[0]) finnhubSend("unsubscribe", finnhubSub);
+      strncpy(finnhubSub, symList[symSel], SYM_LEN - 1);
+      finnhubSend("subscribe", finnhubSub);
+      rtPrice = 0; rtSymbol[0] = 0;
+    }
+  }
 }
 
 // ---- drawing helpers (smooth U8g2 fonts, baseline cursor) ----
@@ -450,23 +813,15 @@ int solarTermDay(int year, int idx) {
   int Y = year % 100;
   return (int)floorf(Y * 0.2422f + SOLAR_TERMS[idx].c) - (Y - 1) / 4;
 }
-// Current term (most recent) + next term with its date.
-void solarTermInfo(int y, int m, int d, int &curIdx, int &nextIdx,
-                   int &nextMonth, int &nextDay, bool &isTermToday) {
-  long today = daysFromCivil(y, m, d);
-  long bestPast = -1000000, bestFuture = 1000000;
-  curIdx = 23; nextIdx = 0; nextMonth = 1; nextDay = 5; isTermToday = false;
-  for (int yy = y - 1; yy <= y + 1; yy++) {
-    for (int i = 0; i < 24; i++) {
-      long t = daysFromCivil(yy, SOLAR_TERMS[i].month, solarTermDay(yy, i));
-      if (t == today) { isTermToday = true; curIdx = i; }
-      if (t <= today && t > bestPast) { bestPast = t; if (!isTermToday || t == today) curIdx = i; }
-      if (t > today && t < bestFuture) {
-        bestFuture = t; nextIdx = i;
-        nextMonth = SOLAR_TERMS[i].month; nextDay = solarTermDay(yy, i);
-      }
-    }
-  }
+
+// Solar term index on today+offsetDays, or -1 if none that day.
+int solarTermOnOffset(int y, int m, int d, int offsetDays) {
+  long target = daysFromCivil(y, m, d) + offsetDays;
+  for (int yy = y - 1; yy <= y + 1; yy++)
+    for (int i = 0; i < 24; i++)
+      if (daysFromCivil(yy, SOLAR_TERMS[i].month, solarTermDay(yy, i)) == target)
+        return i;
+  return -1;
 }
 
 // Festival today, or "" if none. Lunar festivals + 清明/冬至.
@@ -572,105 +927,97 @@ void drawWeather(const WeatherData &w) {
   }
   int Y = t.tm_year + 1900, M = t.tm_mon + 1, D = t.tm_mday;
   LunarDate L = toLunar(Y, M, D);
-  int curIdx, nextIdx, nextMonth, nextDay; bool termToday;
-  solarTermInfo(Y, M, D, curIdx, nextIdx, nextMonth, nextDay, termToday);
-  String festival = festivalToday(L, curIdx, termToday);
+  int termTodayIdx = solarTermOnOffset(Y, M, D, 0);
+  int termTmrIdx = solarTermOnOffset(Y, M, D, 1);
+  String festival = festivalToday(L, termTodayIdx >= 0 ? termTodayIdx : 0,
+                                  termTodayIdx >= 0);
   static const char *weekday[] = {"日","一","二","三","四","五","六"};
 
-  // Header: Gregorian date + weekday (Chinese), ganzhi year right.
+  // Page-1 layout (v7.3 redesign, fixed positions - no jumping):
+  //   weekday + ganzhi year (left)   (cn 32, y16, bottom 48)
+  //   date            clock HH:MM    (baseline 88, clock 32px,
+  //     top ~56 - clear gap under ganzhi; v7.3.1 fix: 42px clock
+  //     overlapped the ganzhi year)
+  //   divider y100
+  //   lunar date big                 (cn 48, y110)
+  //   RESERVED line                  (cn 32, y168) - festival /
+  //     今日初一/十五 / 今日/明日節氣 only; blank otherwise.
+  //     (no days-until-初一 line; reserved for solar term/festival.)
+  //   divider y238, weather below (condition above icon, temp
+  //   smaller/lower). Clock redraws once per minute (loop()).
   char buf[40];
-  snprintf(buf, sizeof(buf), "%d-%02d-%02d", Y, M, D);
-  textAt(MARGIN, 58, u8g2_font_helvB24_tf, COL_GREY, buf);
   String wd = String("星期") + weekday[t.tm_wday];
-  cnAt(190, 28, 32, COL_WHITE, wd.c_str());
+  int topX = MARGIN + cnAt(MARGIN, 16, 32, COL_WHITE, wd.c_str());
   String gz = ganzhiYear(L.year);
-  cnAt(RIGHT_EDGE - cnWidth(gz.c_str(), 32), 28, 32, COL_YELLOW, gz.c_str());
-  d->drawFastHLine(MARGIN, 74, RIGHT_EDGE - MARGIN, COL_DARKGREY);
+  cnAt(topX + 16, 16, 32, COL_YELLOW, gz.c_str());
+  snprintf(buf, sizeof(buf), "%d-%02d-%02d", Y, M, D);
+  textAt(MARGIN, 88, u8g2_font_helvB24_tf, COL_GREY, buf);
+  snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
+  textRight(RIGHT_EDGE, 88, u8g2_font_logisoso32_tn, COL_WHITE, buf);
+  d->drawFastHLine(MARGIN, 100, RIGHT_EDGE - MARGIN, COL_DARKGREY);
 
-  // Lunar date, big. 初一/十五 highlighted.
+  // Lunar date, big. 初一/十五 highlighted yellow on the day.
   String lunar = String("農曆") + lunarMonthName(L) + lunarDayName(L.day);
   bool special = L.day == 1 || L.day == 15;
-  cnCenter(88, 48, special ? COL_YELLOW : COL_WHITE, lunar.c_str());
-  // Days until next 初一 / 十五, or festival today.
-  String line2;
-  uint16_t line2Col = COL_GREY;
+  cnCenter(110, 48, special ? COL_YELLOW : COL_WHITE, lunar.c_str());
+
+  // Reserved line: festival / 初一十五 / solar term today-tomorrow.
+  // Segments drawn centred with their own colours; blank on a
+  // normal day so nothing below moves.
+  String seg1; uint16_t seg1Col = COL_WHITE;
   if (festival.length()) {
-    line2 = String("今日節日：") + festival;
-    line2Col = COL_RED;
-  } else if (L.day == 1) {
-    line2 = "今日初一";
-    line2Col = COL_YELLOW;
-  } else if (L.day == 15) {
-    line2 = "今日十五";
-    line2Col = COL_YELLOW;
-  } else if (L.day < 15) {
-    line2 = String("距十五還有") + String(15 - L.day) + "日";
-  } else {
-    line2 = String("距初一還有") + String(L.monthLen - L.day + 1) + "日";
-  }
-  // line2 may mix Chinese and digits: draw Chinese parts and number.
+    seg1 = String("今日節日：") + festival; seg1Col = COL_RED;
+  } else if (L.day == 1) { seg1 = "今日初一"; seg1Col = COL_YELLOW; }
+  else if (L.day == 15) { seg1 = "今日十五"; seg1Col = COL_YELLOW; }
+  String seg2;
+  if (termTodayIdx >= 0 && festival != SOLAR_TERMS[termTodayIdx].name)
+    seg2 = String("今日") + SOLAR_TERMS[termTodayIdx].name;
+  else if (termTmrIdx >= 0)
+    seg2 = String("明日") + SOLAR_TERMS[termTmrIdx].name;
   {
-    int total = 0;
-    for (size_t i = 0; i < line2.length();) {
-      unsigned char c = line2[i];
-      if (c < 0x80) { total += 18; i++; }
-      else { total += 32; i += 3; }
-    }
-    int x = (480 - total) / 2;
-    size_t i = 0;
-    while (i < line2.length()) {
-      unsigned char c = line2[i];
-      if (c < 0x80) {
-        char nb[8]; int n = 0;
-        while (i < line2.length() && (unsigned char)line2[i] < 0x80 && n < 7)
-          nb[n++] = line2[i++];
-        nb[n] = 0;
-        textAt(x, 176, u8g2_font_helvB24_tf, line2Col, nb);
-        x += 18 * n;
-      } else {
-        String ch = line2.substring(i, i + 3);
-        cnAt(x, 146, 32, line2Col, ch.c_str());
-        x += 32; i += 3;
-      }
-    }
+    int w1 = seg1.length() ? cnWidth(seg1.c_str(), 32) : 0;
+    int w2 = seg2.length() ? cnWidth(seg2.c_str(), 32) : 0;
+    int sep = (w1 && w2) ? 24 : 0;
+    int x = (480 - w1 - sep - w2) / 2;
+    if (w1) x += cnAt(x, 168, 32, seg1Col, seg1.c_str());
+    if (sep) { textAt(x + 4, 196, u8g2_font_helvB24_tf, COL_GREY, "."); x += sep; }
+    if (w2) cnAt(x, 168, 32, COL_CYAN, seg2.c_str());
   }
-  // Solar term: current + next with date.
-  String termLine = String("節氣") + SOLAR_TERMS[curIdx].name +
-                    " 下一個" + SOLAR_TERMS[nextIdx].name;
-  int tx = MARGIN;
-  tx += cnAt(tx, 190, 32, COL_CYAN, termLine.c_str());
-  snprintf(buf, sizeof(buf), " %d-%d", nextMonth, nextDay);
-  textAt(tx, 220, u8g2_font_helvB24_tf, COL_CYAN, buf);
+  const int dy = 0; // fixed layout: weather never shifts
   d->drawFastHLine(MARGIN, 238, RIGHT_EDGE - MARGIN, COL_DARKGREY);
 
-  // Weather: icon + condition, temp, humidity, tomorrow forecast.
+  // Weather layout (v7.3):
+  // condition text ABOVE the icon (left column), icon below it;
+  // temperature right of icon, smaller font (42 vs 58) and lower,
+  // with a clear gap under the condition row. Humidity aligns with
+  // condition label / temperature baseline. Forecast is indented
+  // right so tall icons (thunder/snow) never overlap it; warning
+  // row below forecast. Works with dy=0 (solar-term line) and
+  // dy=-44 (collapsed), with or without warning.
   if (w.ok) {
-    drawWeatherIcon(w.icon, MARGIN, 252);
-    cnAt(170, 262, 32, COL_WHITE, iconTextCn(w.icon));
+    cnAt(MARGIN, 242 + dy, 32, COL_WHITE, iconTextCn(w.icon));
+    drawWeatherIcon(w.icon, MARGIN, 292 + dy);
     snprintf(buf, sizeof(buf), "%.0fC", w.temp);
-    textAt(170, 352, u8g2_font_logisoso58_tn, COL_YELLOW, buf);
-    cnAt(330, 262, 32, COL_CYAN, "濕度");
+    textAt(185, 360 + dy, u8g2_font_logisoso42_tn, COL_YELLOW, buf);
+    cnAt(340, 242 + dy, 32, COL_CYAN, "濕度");
     snprintf(buf, sizeof(buf), "%d%%", w.hum);
-    textAt(330, 352, u8g2_font_helvB24_tf, COL_CYAN, buf);
+    textAt(340, 360 + dy, u8g2_font_helvB24_tf, COL_CYAN, buf);
     if (w.fcOk) {
-      int fx = MARGIN;
-      fx += cnAt(fx, 372, 32, COL_GREY, "明日");
+      int fx = 128;
+      fx += cnAt(fx, 372 + dy, 32, COL_GREY, "明日");
       snprintf(buf, sizeof(buf), " %d-%dC ", w.fcMin, w.fcMax);
-      textAt(fx, 402, u8g2_font_helvB24_tf, COL_GREY, buf);
+      textAt(fx, 402 + dy, u8g2_font_helvB24_tf, COL_GREY, buf);
       fx += 18 * (int)strlen(buf);
-      cnAt(fx, 372, 32, COL_GREY, iconTextCn(w.fcIcon));
+      cnAt(fx, 372 + dy, 32, COL_GREY, iconTextCn(w.fcIcon));
     }
     if (w.warn.length()) {
-      cnAt(MARGIN, 408, 32, COL_RED, "警告");
-      textAt(110, 438, u8g2_font_helvB12_tf, COL_RED,
+      cnAt(MARGIN, 408 + dy, 32, COL_RED, "警告");
+      textAt(110, 438 + dy, u8g2_font_helvB12_tf, COL_RED,
              w.warn.substring(0, 34).c_str());
-    } else {
-      textAt(MARGIN, 438, u8g2_font_helvB12_tf, COL_GREY,
-             WEATHER_LOCATION_LABEL);
     }
   } else {
-    cnAt(MARGIN, 280, 32, COL_RED, "天氣");
-    textAt(110, 312, u8g2_font_helvB24_tf, COL_RED, "--");
+    cnAt(MARGIN, 280 + dy, 32, COL_RED, "天氣");
+    textAt(110, 312 + dy, u8g2_font_helvB24_tf, COL_RED, "--");
   }
 }
 
@@ -697,25 +1044,179 @@ void drawBus(const char times[5][3][6], const bool okArr[5], const String &updat
   }
 }
 
-void drawIndex(const float price[3], const float pct[3], const bool okArr[3], const String &updated) {
-  textAt(MARGIN, 42, u8g2_font_helvB24_tf, COL_WHITE, STOCK_PAGE_TITLE);
-  char buf[24]; snprintf(buf, sizeof(buf), "%s HKT", updated.c_str());
-  textRight(RIGHT_EDGE, 42, u8g2_font_helvB18_tf, COL_GREY, buf);
-  int y = 72;
-  for (int i = 0; i < STOCK_COUNT && i < MAX_STOCKS; i++) {
-    if (i > 0) d->drawFastHLine(MARGIN, y - 10, RIGHT_EDGE - MARGIN, 0x2104);
-    textAt(MARGIN, y + 28, u8g2_font_helvB24_tf, COL_YELLOW, STOCK_DEFS[i].label);
-    if (okArr[i]) {
-      snprintf(buf, sizeof(buf), "%.*f", STOCK_DEFS[i].decimals, price[i]);
-      textAt(MARGIN, y + 92, u8g2_font_logisoso58_tn, COL_WHITE, buf);
-      snprintf(buf, sizeof(buf), "%+.2f%%", pct[i]);
-      textRight(RIGHT_EDGE, y + 92, u8g2_font_helvB24_tf,
-                pct[i] >= 0 ? COL_GREEN : COL_RED, buf);
-    } else {
-      textAt(MARGIN, y + 92, u8g2_font_logisoso58_tn, COL_RED, "--");
+
+// ---- v7 stock page layout ----
+// EDIT button top-right opens keypad; symbol chips row tap to select.
+// v7.3: bigger targets (finger accuracy on small screen); touch
+// never changes page, physical KEY button does.
+#define EDIT_X 332
+#define EDIT_Y 8
+#define EDIT_W 120
+#define EDIT_H 56
+#define CHIP_Y 384
+#define CHIP_H 52
+int chipWidth() { return (RIGHT_EDGE - MARGIN) / (symCount > 0 ? symCount : 1); }
+
+void drawStock(const StockData &st, const String &updated) {
+  const char *sym = symList[symSel];
+  textAt(MARGIN, 48, u8g2_font_helvB24_tf, COL_YELLOW, sym);
+  // EDIT button
+  d->drawRoundRect(EDIT_X, EDIT_Y, EDIT_W, EDIT_H, 8, COL_CYAN);
+  textAt(EDIT_X + 34, EDIT_Y + 37, u8g2_font_helvB24_tf, COL_CYAN, "EDIT");
+  bool rtFresh = rtPrice > 0 && strcmp(rtSymbol, sym) == 0 &&
+                 millis() - rtAtMs < 60000;
+  if (st.ok && strcmp(st.symbol, sym) == 0) {
+    float showPrice = rtFresh ? rtPrice : st.price;
+    float showPct = st.prevClose > 0
+        ? (showPrice - st.prevClose) / st.prevClose * 100.0f : st.pct;
+    int decimals = showPrice >= 1000 ? 0 : 2;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.*f", decimals, showPrice);
+    textAt(MARGIN, 118, u8g2_font_logisoso58_tn, COL_WHITE, buf);
+    snprintf(buf, sizeof(buf), "%+.2f%%", showPct);
+    textRight(RIGHT_EDGE, 118, u8g2_font_helvB24_tf,
+              showPct >= 0 ? COL_GREEN : COL_RED, buf);
+    // quote time (HKT) + source marker: RT = Finnhub trade overlay
+    char qt[16] = "--:--";
+    if (st.quoteTime > 0) {
+      time_t tt = (time_t)st.quoteTime;
+      struct tm tmv; localtime_r(&tt, &tmv);
+      strftime(qt, sizeof(qt), "%H:%M", &tmv);
     }
-    y += 124;
+    snprintf(buf, sizeof(buf), "%s %s HKT", rtFresh ? "RT" : "Yahoo", qt);
+    textAt(MARGIN, 146, u8g2_font_helvB18_tf,
+           rtFresh ? COL_GREEN : COL_GREY, buf);
+    snprintf(buf, sizeof(buf), "prev %.*f %s", decimals, st.prevClose,
+             st.currency);
+    textRight(RIGHT_EDGE, 146, u8g2_font_helvB18_tf, COL_GREY, buf);
+    // intraday chart
+    const int cx0 = MARGIN, cx1 = RIGHT_EDGE, cy0 = 164, cy1 = 360;
+    d->drawRect(cx0, cy0, cx1 - cx0, cy1 - cy0, 0x2104);
+    if (st.n >= 2 && st.hi > st.lo) {
+      // previous-close dashed reference line
+      if (st.prevClose >= st.lo && st.prevClose <= st.hi) {
+        int py = cy1 - (int)((st.prevClose - st.lo) / (st.hi - st.lo) *
+                             (cy1 - cy0 - 8)) - 4;
+        for (int x = cx0 + 2; x < cx1 - 2; x += 10)
+          d->drawFastHLine(x, py, 5, COL_DARKGREY);
+      }
+      uint16_t col = showPct >= 0 ? COL_GREEN : COL_RED;
+      int prevX = cx0 + 2;
+      int prevY = cy1 - (int)((st.series[0] - st.lo) / (st.hi - st.lo) *
+                              (cy1 - cy0 - 8)) - 4;
+      for (int i = 1; i < st.n; i++) {
+        int x = cx0 + 2 + (cx1 - cx0 - 4) * i / (st.n - 1);
+        int y = cy1 - (int)((st.series[i] - st.lo) / (st.hi - st.lo) *
+                            (cy1 - cy0 - 8)) - 4;
+        d->drawLine(prevX, prevY, x, y, col);
+        d->drawLine(prevX, prevY + 1, x, y + 1, col); // 2px thick
+        prevX = x; prevY = y;
+      }
+      char hb[24], lb[24];
+      snprintf(hb, sizeof(hb), "%.*f", decimals, st.hi);
+      snprintf(lb, sizeof(lb), "%.*f", decimals, st.lo);
+      textAt(cx0 + 6, cy0 + 20, u8g2_font_helvB12_tf, COL_GREY, hb);
+      textAt(cx0 + 6, cy1 - 6, u8g2_font_helvB12_tf, COL_GREY, lb);
+    } else {
+      textCenter(280, u8g2_font_helvB18_tf, COL_GREY, "no chart data");
+    }
+  } else {
+    textAt(MARGIN, 118, u8g2_font_logisoso58_tn, COL_RED, "--");
+    textAt(MARGIN, 160, u8g2_font_helvB18_tf, COL_GREY,
+           "Loading / check code");
   }
+  // symbol chips
+  int cw = chipWidth();
+  for (int i = 0; i < symCount; i++) {
+    int x = MARGIN + i * cw;
+    bool sel = i == symSel;
+    if (sel) d->fillRoundRect(x + 2, CHIP_Y, cw - 4, CHIP_H, 8, 0x2104);
+    d->drawRoundRect(x + 2, CHIP_Y, cw - 4, CHIP_H, 8,
+                     sel ? COL_YELLOW : COL_DARKGREY);
+    const uint8_t *f = strlen(symList[i]) > 6 ? u8g2_font_helvB12_tf
+                                              : u8g2_font_helvB18_tf;
+    d->setFont(f);
+    int16_t bx, by; uint16_t tw, th;
+    d->getTextBounds(symList[i], 0, 0, &bx, &by, &tw, &th);
+    textAt(x + (cw - tw) / 2, CHIP_Y + 35, f,
+           sel ? COL_YELLOW : COL_GREY, symList[i]);
+  }
+  (void)updated;
+}
+
+// ---- on-device keypad ----
+static const char *KEY_ROWS[4] = {
+  "1234567890",
+  "QWERTYUIOP",
+  "ASDFGHJKL.",
+  "ZXCVBNM^-=",
+};
+#define KEY_X0 24
+#define KEY_Y0 128
+#define KEY_W 43
+#define KEY_H 56
+void drawKeypad() {
+  textAt(MARGIN, 44, u8g2_font_helvB24_tf, COL_WHITE, "Stock code");
+  d->drawRoundRect(MARGIN, 58, RIGHT_EDGE - MARGIN, 52, 8, COL_CYAN);
+  textAt(MARGIN + 14, 96, u8g2_font_helvB24_tf, COL_YELLOW,
+         editBuf[0] ? editBuf : "_");
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 10; c++) {
+      int x = KEY_X0 + c * KEY_W, y = KEY_Y0 + r * KEY_H;
+      d->drawRoundRect(x + 2, y + 2, KEY_W - 4, KEY_H - 4, 6, 0x2104);
+      char k[2] = {KEY_ROWS[r][c], 0};
+      textAt(x + 14, y + 38, u8g2_font_helvB24_tf, COL_WHITE, k);
+    }
+  }
+  // bottom row: DEL / CLEAR / CANCEL / OK
+  const char *labels[4] = {"DEL", "CLEAR", "CANCEL", "OK"};
+  int bw = (RIGHT_EDGE - MARGIN) / 4;
+  for (int i = 0; i < 4; i++) {
+    int x = MARGIN + i * bw, y = KEY_Y0 + 4 * KEY_H;
+    uint16_t col = i == 3 ? COL_GREEN : (i == 2 ? COL_RED : COL_GREY);
+    d->drawRoundRect(x + 2, y + 2, bw - 4, 48, 8, col);
+    d->setFont(u8g2_font_helvB18_tf);
+    int16_t bx, by; uint16_t tw, th;
+    d->getTextBounds(labels[i], 0, 0, &bx, &by, &tw, &th);
+    textAt(x + (bw - tw) / 2, y + 34, u8g2_font_helvB18_tf, col, labels[i]);
+  }
+}
+// Returns: 0 none, 1 redraw, 2 confirmed new code, 3 cancelled
+int keypadTap(int x, int y) {
+  if (y >= KEY_Y0 && y < KEY_Y0 + 4 * KEY_H && x >= KEY_X0) {
+    int c = (x - KEY_X0) / KEY_W, r = (y - KEY_Y0) / KEY_H;
+    if (c < 10 && r < 4) {
+      int len = strlen(editBuf);
+      if (len < SYM_LEN - 1) {
+        editBuf[len] = KEY_ROWS[r][c];
+        editBuf[len + 1] = 0;
+      }
+      return 1;
+    }
+  }
+  int by = KEY_Y0 + 4 * KEY_H;
+  if (y >= by && y < by + 52 && x >= MARGIN && x < RIGHT_EDGE) {
+    int i = (x - MARGIN) / ((RIGHT_EDGE - MARGIN) / 4);
+    if (i == 0) { int len = strlen(editBuf); if (len) editBuf[len - 1] = 0; return 1; }
+    if (i == 1) { editBuf[0] = 0; return 1; }
+    if (i == 2) return 3;
+    if (i == 3) return editBuf[0] ? 2 : 1;
+  }
+  return 0;
+}
+void applyEditedCode() {
+  // Existing symbol: just select it. New: append (max 6), else
+  // replace the currently selected slot.
+  for (int i = 0; i < symCount; i++) {
+    if (strcmp(symList[i], editBuf) == 0) { symSel = i; saveSymbols(); return; }
+  }
+  if (symCount < MAX_SYMBOLS) {
+    strncpy(symList[symCount], editBuf, SYM_LEN - 1);
+    symSel = symCount++;
+  } else {
+    strncpy(symList[symSel], editBuf, SYM_LEN - 1);
+  }
+  saveSymbols();
 }
 
 // Mirror (optional) then rotate clockwise DISPLAY_ROTATION*90 deg,
@@ -780,44 +1281,112 @@ void flushDisplay() {
   }
 }
 
+// Touch coordinates come back in panel-buffer space (after SensorLib
+// swap/mirror), while buttons are drawn in canvas space. flushDisplay()
+// transforms canvas -> panel (shipped ROTATION 2 + MIRROR 1 = vertical
+// flip), so hit-testing must apply the INVERSE transform, otherwise
+// top/bottom are swapped: EDIT (canvas top) and chips (canvas bottom)
+// could never be tapped and every tap fell through to tap-half page
+// change. Tap-half/swipe only used x, which the flip leaves unchanged,
+// which is why page changing appeared to work. This is the exact
+// inverse of the flushDisplay() switch above for every mode.
+void touchToCanvas(int16_t px, int16_t py, int16_t &cx, int16_t &cy) {
+  int mode = (DISPLAY_MIRROR ? 4 : 0) | (DISPLAY_ROTATION & 3);
+  switch (mode) {
+    case 0: cx = px;         cy = py;         break;
+    case 2: cx = 479 - px;   cy = 479 - py;   break;
+    case 4: cx = 479 - px;   cy = py;         break;
+    case 6: cx = px;         cy = 479 - py;   break; // shipped setting
+    case 1: cx = py;         cy = 479 - px;   break;
+    case 3: cx = 479 - py;   cy = px;         break;
+    case 5: cx = 479 - py;   cy = 479 - px;   break;
+    default: cx = py;        cy = px;         break; // 7 transpose
+  }
+}
+
 void draw() {
   if (screenState == SCR_OFF) return; // panel off: no redraw work
   // Snapshot cached data under the mutex (fast copy) so the background
   // fetch task can never tear a frame; drawing itself never blocks
   // on the network.
   WeatherData wSnap; char timesSnap[5][3][6]; bool busOkSnap[5];
-  float priceSnap[3], pctSnap[3]; bool idxOkSnap[3];
+  StockData stockSnap;
   String updated; bool fetching, hasData;
   xSemaphoreTake(dataMutex, portMAX_DELAY);
   wSnap = wx;
   memcpy(timesSnap, routeTimes, sizeof(timesSnap));
   memcpy(busOkSnap, routeOk, sizeof(busOkSnap));
-  memcpy(priceSnap, idxPrice, sizeof(priceSnap));
-  memcpy(pctSnap, idxPct, sizeof(pctSnap));
-  memcpy(idxOkSnap, idxOk, sizeof(idxOkSnap));
+  stockSnap = stock;
   updated = pageUpdated[page];
   fetching = pageFetching[page];
   hasData = pageHasData[page];
   xSemaphoreGive(dataMutex);
 
   d->fillScreen(0x0000);
-  if (page == 0) drawWeather(wSnap);
+  if (page == 2 && editing) drawKeypad();
+  else if (page == 0) drawWeather(wSnap);
   else if (page == 1) drawBus(timesSnap, busOkSnap, updated);
-  else drawIndex(priceSnap, pctSnap, idxOkSnap, updated);
+  else drawStock(stockSnap, updated);
   const char *status = statusMsg.c_str();
   if (WiFi.status() != WL_CONNECTED && pageHasData[page] == false && statusMsg == "Starting...")
     status = "WiFi disconnected";
   else if (fetching && !hasData) status = "Loading...";
   else if (fetching) status = "Updating...";
-  else if (hasData) status = "Updated - swipe/tap for page";
+  else if (page == 2 && editing) status = "Type code, OK to save";
+  else if (page == 2 && hasData) status = "Tap EDIT/chips - KEY btn: page";
+  else if (hasData) status = "Updated - KEY button: next page";
   textAt(MARGIN, 448, u8g2_font_helvB12_tf, COL_DARKGREY, status);
   drawDots();
   flushDisplay();
 }
 
+
+// Weather (v7.1, battery): HKO current weather report is hourly
+// (temperature/humidity recordTime on the hour, published ~HH:02)
+// and the local forecast/icon updates ~HH:45. So fetch only just
+// after those slots: HH:WEATHER_FETCH_MIN_1 and HH:WEATHER_FETCH_MIN_2
+// (default 03 and 46) = max 2 fetches/hour while page 1 is active.
+// Entering page 1 fetches once if the last successful fetch was
+// before the most recent slot (or no data yet); if already fetched
+// after that slot, no fetch. Warning changes between slots are
+// picked up at the next slot or on re-entering after a slot.
+bool weatherStale() {
+  if (!pageHasData[0]) return true;
+  struct tm t;
+  if (!getLocalTime(&t, 10) || wxFetchedEpoch == 0) {
+    // No wall clock yet: plain TTL fallback.
+    return millis() - pageFetchedAt[0] >=
+           (unsigned long)WEATHER_FALLBACK_MIN * 60000UL;
+  }
+  time_t now = mktime(&t);
+  time_t latestSlot = 0;
+  for (int dayOff = -1; dayOff <= 0; dayOff++) {
+    struct tm slot = t;
+    slot.tm_mday += dayOff; slot.tm_sec = 0;
+    slot.tm_min = WEATHER_FETCH_MIN_1;
+    time_t e1 = mktime(&slot);
+    slot.tm_min = WEATHER_FETCH_MIN_2;
+    time_t e2 = mktime(&slot);
+    if (e1 <= now && e1 > latestSlot) latestSlot = e1;
+    if (e2 <= now && e2 > latestSlot) latestSlot = e2;
+  }
+  if (wxFetchedEpoch >= latestSlot) return false;
+  // Slot passed since last success: fetch, but throttle failed
+  // retries to once per 5 minutes.
+  return millis() - pageFetchedAt[0] >= 300000UL ||
+         wxFetchedEpoch == 0;
+}
+
 bool pageStale(int pg) {
+  // Stock page: 20s poll while visible (stockBackoffMs grows on
+  // errors/429). Other pages: 60s cache as before.
+  unsigned long interval = pg == 2 ? stockBackoffMs : CACHE_MS;
   xSemaphoreTake(dataMutex, portMAX_DELAY);
-  bool stale = !pageHasData[pg] || (millis() - pageFetchedAt[pg] >= CACHE_MS);
+  bool stale = pg == 0 ? weatherStale()
+                       : (!pageHasData[pg] ||
+                          (millis() - pageFetchedAt[pg] >= interval));
+  if (pg == 2 && stock.ok && strcmp(stock.symbol, symList[symSel]) != 0)
+    stale = true; // symbol changed: fetch now
   xSemaphoreGive(dataMutex);
   return stale;
 }
@@ -851,10 +1420,7 @@ void fetchTask(void *) {
       char timesTmp[5][3][6]; bool busOkTmp[5];
       memcpy(timesTmp, routeTimes, sizeof(timesTmp));
       memcpy(busOkTmp, routeOk, sizeof(busOkTmp));
-      float priceTmp[3], pctTmp[3]; bool idxOkTmp[3];
-      memcpy(priceTmp, idxPrice, sizeof(priceTmp));
-      memcpy(pctTmp, idxPct, sizeof(pctTmp));
-      memcpy(idxOkTmp, idxOk, sizeof(idxOkTmp));
+      StockData stockTmp = stock;
       xSemaphoreGive(dataMutex);
       fetchDoneDirty = true; fetchDonePage = pg; // redraw: "Loading/Updating"
 
@@ -869,11 +1435,16 @@ void fetchTask(void *) {
           } // network/parse failure: keep previous cached times
         }
       } else {
-        for (int i = 0; i < STOCK_COUNT && i < MAX_STOCKS; i++) {
-          float pr, pc;
-          if (fetchIndex(i, pr, pc)) {
-            priceTmp[i] = pr; pctTmp[i] = pc; idxOkTmp[i] = true; anyOk = true;
-          }
+        // Selected symbol only; 20s poll while page visible.
+        StockData fresh;
+        if (fetchStock(symList[symSel], fresh)) {
+          stockTmp = fresh; anyOk = true;
+          stockBackoffMs = (unsigned long)STOCK_REFRESH_SEC * 1000UL;
+        } else {
+          // 429 / network error: back off, keep previous data.
+          if (stockBackoffMs < 300000) stockBackoffMs *= 2;
+          Serial.printf("Stock fetch failed (HTTP %d), backoff %lus\n",
+                        lastHttpCode, stockBackoffMs / 1000);
         }
       }
 
@@ -884,11 +1455,10 @@ void fetchTask(void *) {
           memcpy(routeTimes, timesTmp, sizeof(routeTimes));
           memcpy(routeOk, busOkTmp, sizeof(routeOk));
         } else {
-          memcpy(idxPrice, priceTmp, sizeof(idxPrice));
-          memcpy(idxPct, pctTmp, sizeof(idxPct));
-          memcpy(idxOk, idxOkTmp, sizeof(idxOk));
+          stock = stockTmp;
         }
         pageHasData[pg] = true;
+        if (pg == 0) wxFetchedEpoch = time(nullptr);
         struct tm t;
         if (getLocalTime(&t, 10)) {
           char buf[8]; strftime(buf, sizeof(buf), "%H:%M", &t);
@@ -905,6 +1475,7 @@ void fetchTask(void *) {
 
 void setup() {
   Serial.begin(115200);
+  cpuNormalMhz = getCpuFrequencyMhz();
   dataMutex = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(fetchTask, "fetch", 12288, nullptr, 1,
                           &fetchTaskHandle, 0);
@@ -922,6 +1493,7 @@ void setup() {
   if (canvasOk) d = canvas;
   else Serial.println("Canvas alloc failed, drawing direct (no rotation)");
   touch.setPins(TP_RST, TP_INT);
+  pinMode(TP_INT, INPUT_PULLUP); // CST9220 INT active low (GPIO11)
   touchOk = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (touchOk) {
     touch.setMaxCoordinates(480, 480);
@@ -940,6 +1512,8 @@ void setup() {
     Serial.println("IMU ok, motion wake enabled");
   } else Serial.println("IMU init failed, touch wake only");
 #endif
+  pageButtonInit();
+  loadSymbols();
   lastActivityMs = millis(); lastShiftMs = millis();
   draw();
   statusMsg = "Connecting WiFi..."; draw();
@@ -947,6 +1521,9 @@ void setup() {
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 30000) delay(250);
   if (WiFi.status() != WL_CONNECTED) { statusMsg = "WiFi failed - check config.h"; draw(); return; }
+#if WIFI_MODEM_SLEEP
+  WiFi.setSleep(true); // modem sleep between fetches (battery)
+#endif
   configTime(8 * 3600, 0, "pool.ntp.org", "time.google.com");
   struct tm t; int tries = 0;
   while (!getLocalTime(&t) && tries++ < 20) delay(500);
@@ -956,9 +1533,16 @@ void setup() {
 }
 
 void loop() {
-  static int16_t startX = -1, lastX = -1;
+  static int16_t startX = -1, lastX = -1, startY = -1, lastY = -1;
   static int lastDrawnMinute = -1;
   unsigned long now = millis();
+  if (wakeSwallowTouch && now >= wakeSwallowUntilMs)
+    wakeSwallowTouch = false;
+  // Screen off: light sleep until touch INT or timer wake, then
+  // one normal pass below (IMU motion / night-end checks).
+  powerLightSleep();
+  now = millis();
+  pageButtonPoll();
 
   // ---- burn-in protection: idle dim/off, night mode ----
   unsigned long idleMs = now - lastActivityMs;
@@ -971,6 +1555,7 @@ void loop() {
                screenState == SCR_ON) {
       screenState = SCR_DIM;
       setBrightnessPct(BRIGHTNESS_DIM_PCT);
+      cpuDownclock();
       Serial.println("Screen dim (idle)");
     }
   }
@@ -984,7 +1569,9 @@ void loop() {
   // Motion wake: poll IMU 5x/s; wake on acceleration change vs a
   // slow baseline (pick up / move), ignore desk-level vibration
   // below MOTION_THRESHOLD_G.
-  if (imuOk && now - lastImuMs >= 200) {
+  if (imuOk && now - lastImuMs >=
+      (screenState == SCR_OFF ? (unsigned long)POWER_SAVE_WAKE_MS
+                              : (unsigned long)IMU_POLL_MS)) {
     lastImuMs = now;
     float ax, ay, az;
     if (imu.getAccelerometer(ax, ay, az)) {
@@ -1015,58 +1602,130 @@ void loop() {
   // the page currently on screen.
   if (fetchDoneDirty) {
     fetchDoneDirty = false;
-    if (fetchDonePage == page) draw();
+    if (fetchDonePage == page && screenState != SCR_OFF) draw();
   }
   // Active page only: fetch in background once cache is 60s old.
   // Inactive pages never fetch; nothing fetches while screen off.
   if (screenState != SCR_OFF) requestFetchIfStale(page);
-  // Lunar page: no clock shown; redraw when the date changes.
+  // Page 1 clock: redraw once per minute (also covers date change).
   if (page == 0 && screenState != SCR_OFF) {
     struct tm t;
-    if (getLocalTime(&t, 10) && t.tm_mday != lastDrawnMinute) {
-      lastDrawnMinute = t.tm_mday;
+    if (getLocalTime(&t, 10) && t.tm_min != lastDrawnMinute) {
+      lastDrawnMinute = t.tm_min;
       draw();
     }
   }
-  if (page != 0 && screenState != SCR_OFF && millis() - lastTouchMs >= 60000) {
+  finnhubService();
+  if (page == 2 && !editing && screenState != SCR_OFF && rtPrice > 0 &&
+      strcmp(rtSymbol, symList[symSel]) == 0 &&
+      millis() - rtDrawnMs >= 1000 && rtAtMs > rtDrawnMs) {
+    rtDrawnMs = millis();
+    draw(); // RT overlay price tick (throttled to 1/s)
+  }
+  if (page == 1 && screenState != SCR_OFF && millis() - lastTouchMs >= 60000) {
     page = 0; lastTouchMs = millis(); lastDrawnMinute = -1;
     draw();                    // instant, from cache
     requestFetchIfStale(page); // background only if stale
   }
-  if (touchOk) {
-    int16_t x[2], y[2];
-    uint8_t n = touch.getPoint(x, y, touch.getSupportTouchPoint());
+  static unsigned long lastTouchPollMs = 0;
+  bool touchIntLow = digitalRead(TP_INT) == LOW;
+  if (touchOk && (touchIntLow || startX >= 0 ||
+                  now - lastTouchPollMs >= TOUCH_FALLBACK_POLL_MS)) {
+    lastTouchPollMs = now;
+    TouchPoints tp = touch.getTouchPoints();
+    uint8_t n = tp.hasPoints() ? tp.getPointCount() : 0;
+    // Convert panel-buffer touch coords to canvas coords so gesture
+    // start/end, swipe direction and all hit tests (EDIT, chips,
+    // keypad) match what is drawn on screen.
+    int16_t tx = 0, ty = 0;
+    if (n > 0) touchToCanvas(tp.getPoint(0).x, tp.getPoint(0).y, tx, ty);
     if (n > 0) {
       if (screenState == SCR_OFF) {
         // First tap wakes only; swallow the rest of this touch so
         // it does not also change page.
         wakeSwallowTouch = true;
+        wakeSwallowUntilMs = millis() + 2000;
         wakeScreen("touch");
       } else if (isNight()) {
         // Night: dim lunar page only. Tap just resets the 30s timer,
         // page does not change.
         wakeSwallowTouch = true;
+        wakeSwallowUntilMs = millis() + 2000;
         lastActivityMs = millis();
       } else if (screenState == SCR_DIM) {
         wakeScreen("touch"); // undim; gesture still counts below
       }
       lastActivityMs = millis();
-      if (startX < 0) startX = x[0];
-      lastX = x[0];
+      if (startX < 0) { startX = tx; startY = ty; }
+      lastX = tx; lastY = ty;
     } else if (startX >= 0) {
+      int16_t sx = startX, sy = startY;
+      int dx = lastX - startX;
+      startX = -1; startY = -1;
+      lastTouchMs = millis(); lastActivityMs = millis();
       if (wakeSwallowTouch) {
         wakeSwallowTouch = false;
-        startX = -1;
         delay(10);
         return;
       }
-      int dx = lastX - startX;
-      if (dx < -60) page = (page + 1) % 3;        // swipe left -> next
-      else if (dx > 60) page = (page + 2) % 3;    // swipe right -> prev
-      else page = (startX < 240) ? (page + 2) % 3 : (page + 1) % 3; // tap half
-      startX = -1; lastTouchMs = millis(); lastActivityMs = millis(); lastDrawnMinute = -1;
-      draw();                    // instant, from cache (no network)
-      requestFetchIfStale(page); // background only if cache >=60s old
+      bool tap = abs(dx) <= 60 && abs(lastY - sy) <= 60;
+      if (page == 2 && editing) {
+        if (tap) {
+          int r = keypadTap(sx, sy);
+          if (r == 2) { // OK: save code, fetch it now
+            applyEditedCode();
+            editing = false;
+            rtPrice = 0; rtSymbol[0] = 0;
+            xSemaphoreTake(dataMutex, portMAX_DELAY);
+            pageHasData[2] = false;
+            xSemaphoreGive(dataMutex);
+            draw();
+            requestFetchIfStale(page);
+          } else if (r == 3) { // CANCEL
+            editing = false;
+            draw();
+          } else if (r == 1) {
+            draw();
+          }
+        }
+        delay(10);
+        return;
+      }
+      // Interactive elements first: a tap (resolved on release,
+      // <=60px movement) on EDIT/chips/keypad never changes page.
+      // Hit zones are padded beyond the drawn boxes for fingers.
+      if (page == 2 && tap &&
+          sx >= EDIT_X - 32 && sx < EDIT_X + EDIT_W + 28 &&
+          sy >= 0 && sy < EDIT_Y + EDIT_H + 20) {
+        strncpy(editBuf, symList[symSel], SYM_LEN - 1);
+        editBuf[SYM_LEN - 1] = 0;
+        editing = true;
+        draw();
+        delay(10);
+        return;
+      }
+      if (page == 2 && tap && sy >= CHIP_Y - 16 && sy < CHIP_Y + CHIP_H + 12 &&
+          sx >= MARGIN - 12 && sx < RIGHT_EDGE + 12) {
+        int idx = (sx - MARGIN) / chipWidth();
+        if (idx < 0) idx = 0;
+        if (idx >= symCount) idx = symCount - 1;
+        if (idx >= 0 && idx < symCount && idx != symSel) {
+          symSel = idx;
+          saveSymbols();
+          rtPrice = 0; rtSymbol[0] = 0;
+          xSemaphoreTake(dataMutex, portMAX_DELAY);
+          pageHasData[2] = false;
+          xSemaphoreGive(dataMutex);
+          draw();
+          requestFetchIfStale(page);
+        }
+        delay(10);
+        return;
+      }
+      // v7.3: touch never changes page (no swipe, no tap-half).
+      // Physical KEY button changes page; touch is only for
+      // in-page functions (EDIT/chips/keypad above) and waking.
+      (void)dx; (void)sx; (void)sy;
     }
   }
   delay(10);

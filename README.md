@@ -8,34 +8,53 @@ A three-page desk display for this board: Chinese lunar calendar +
 weather, Hong Kong bus/minibus departures, and stock/index quotes.
 Built with Muse.
 
-Swipe left/right, or tap the left/right half of the screen, to change
-page. Dots at the bottom show the current page, and after 60 seconds
-with no touch it returns to page 1 automatically.
+**Version 7.3.1.** Short-press the physical **KEY button** (the
+custom-function button, GPIO18) to change page 1 → 2 → 3 → 1.
+Touch never changes page — on a 2.16-inch screen fingers miss small
+targets, so touch is only for in-page functions (stock EDIT/chips/
+keypad) and waking the screen. Do not use PWR (long press powers
+off) or BOOT (held at power-on = download mode) for page change.
+Dots at the bottom show the current page; the bus page returns to
+page 1 after 60 seconds idle (the stock page stays).
 
 ![Page 1: Chinese lunar calendar and weather](docs/page1-preview.svg)
 
 *Page 1 preview (sample weather values).*
 
-- **Page 1 (default) — Chinese lunar page, no clock:** Gregorian date
-  + weekday in Chinese + ganzhi year (e.g. 丙午年), big lunar date
-  (e.g. 農曆冬月廿三), 初一/十五 highlighted in yellow, days until the
-  next 初一/十五, festival today in red if any
-  （春節/元宵/端午/七夕/中秋/重陽/臘八/除夕/清明/冬至）, current solar
-  term + next solar term with date (e.g. 節氣冬至 下一個小寒 1-5), and
-  Hong Kong Observatory weather: drawn sun/cloud/rain/thunder/fog
-  icon, Chinese condition text, temperature, humidity, tomorrow's
-  forecast, and warning message if any. The weather station is set
-  in `include/config.h` (default: Hong Kong Observatory).
+- **Page 1 (default) — Chinese lunar page with clock:** weekday +
+  ganzhi year (e.g. 丙午年）, Gregorian date + HH:MM clock, big lunar
+  date (e.g. 農曆冬月廿四）, and a reserved line that only shows
+  今日節日 (festival today, red), 今日初一/今日十五 (yellow), or
+  今日/明日節氣 (solar term today/tomorrow) — blank on ordinary
+  days, so the layout never jumps. Hong Kong Observatory weather:
+  Chinese condition text above a drawn sun/cloud/rain/thunder/fog
+  icon, temperature, humidity, tomorrow's forecast, and warning
+  message if any. The weather station is set in `include/config.h`
+  (default: Hong Kong Observatory). Weather is fetched only at
+  HH:03 and HH:46, matching HKO's hourly update times.
 - **Page 2:** next KMB / green minibus departure times for up to 5
   routes, shown as **HH:MM**. Next departure big in green, following
   two smaller in white. Routes are set in `include/routes.h`.
-- **Page 3:** up to 3 stock/index quotes with % change (NASDAQ, SOX
-  and SOXL by default). Symbols are set in `include/stocks.h`.
+  Refreshes every 60s while visible.
+- **Page 3:** one selected stock/index with a Yahoo intraday chart
+  (1-minute bars), big price and % change vs previous close. Tap
+  **EDIT** to type a code on the on-device keypad (letters, digits,
+  `.` `^` `-` `=`); up to 6 codes are saved on the device (NVS,
+  survive reboot) and switched by tapping the chips at the bottom.
+  `include/stocks.h` only provides first-boot defaults. Polls Yahoo
+  every 20s while visible. Optional Finnhub real-time overlay for
+  plain US tickers (green **RT** marker): set `FINNHUB_ENABLE 1`
+  and paste your own free key in `include/config.h` — off by
+  default, and the key must never be committed/shared. Indices
+  (^IXIC, ^SOX) and HK symbols use Yahoo.
 
 Only the page on screen runs: inactive pages do no network fetches
-and no redraws. Each page's data is cached for 60 seconds and fetched
-in a background task, so swiping is instant and never blocked by the
-network.
+and no redraws. Page data is cached and fetched in a background
+task, so page changes are instant and never blocked by the network.
+While the screen is off nothing fetches, the CPU light-sleeps
+(waking on touch, KEY button, motion poll or timer) and runs at
+80MHz when dim/off — see power settings in `include/config.h`,
+each switchable off if your router/board misbehaves.
 
 ## Example routes
 
@@ -55,7 +74,7 @@ approximate formula (verified 冬至 2026-12-22, 小寒 2027-01-05);
 in rare years a solar term can be off by one day.
 
 Chinese glyphs are a subset bitmap font in `include/cn_font.h`
-(118 characters at 32px/48px, generated from Noto Sans CJK Bold
+(subset at 32px/48px, generated from Noto Sans CJK Bold
 HK) — only the characters page 1 uses, to keep the firmware
 small. If you add new Chinese text to page 1, the font must be
 regenerated to include the new characters, otherwise they will
@@ -77,19 +96,15 @@ plenty either way.
 
 1. `include/config.h` — fill in `WIFI_SSID` / `WIFI_PASSWORD`.
    **Never commit real credentials to a public repository.**
-   Also set `WEATHER_LOCATION_LABEL` (text shown on page 1) and
-   `HKO_STATION_NAME` (must match a `place` value in the HKO current
-   weather API exactly).
+   Also set `HKO_STATION_NAME` (must match a `place` value in the
+   HKO current weather API exactly).
 2. `include/routes.h` — your bus/minibus routes (see the comments in
    that file), plus `BUS_PAGE_TITLE` for the top of page 2.
-3. `include/stocks.h` — your page 3 symbols, one line each:
-   `{ "LABEL", "SYMBOL", decimals }`. `SYMBOL` is the Yahoo Finance
-   symbol, URL-encoded: indices start with `^`, written as `%5E`
-   (e.g. `"%5EIXIC"` NASDAQ, `"%5EHSI"` Hang Seng, `"%5EGSPC"`
-   S&P 500); plain tickers need no encoding (e.g. `"AAPL"`,
-   `"0700.HK"`). `decimals` is the price decimal places (0 for big
-   indices, 2 for most stocks). Maximum 3 symbols, plus
-   `STOCK_PAGE_TITLE` for the top of page 3.
+3. `include/stocks.h` — first-boot default symbols only; codes
+   entered on the device (EDIT keypad) are saved in NVS and take
+   over. Symbols are Yahoo Finance symbols; indices start with `^`
+   (typed as-is on the keypad). Optional: Finnhub real-time overlay
+   in `include/config.h` (`FINNHUB_ENABLE`, `FINNHUB_API_KEY`).
 
 ### Display orientation
 
@@ -122,14 +137,16 @@ firmware includes, all adjustable in `include/config.h`:
 
 Wake behaviour:
 
-- Screen dim/off: **tap** wakes. The first tap only wakes; it does
-  not change page.
+- Screen dim/off: **tap** or **KEY button** wakes. The first tap /
+  press only wakes; it does not change page.
 - **Pick up / move** the board wakes it too (IMU). If the IMU fails
   to start, it logs to serial and falls back to touch only.
 - **Night (00:00–07:00):** screen stays off. Tap/pick-up shows the
   dim lunar page only, then auto-off after 30s.
-- While off: no redraws and no network fetches. On wake, the page
-  shows cached data instantly and refreshes if older than 60s.
+- While off: no redraws and no network fetches; the CPU
+  light-sleeps between 500ms timer wakes (motion/night-end check)
+  and downclocks to 80MHz when dim/off. On wake, the page shows
+  cached data instantly and refreshes if stale.
 
 ## Build and flash
 
@@ -157,9 +174,10 @@ pio device monitor --baud 115200
 - Hong Kong Observatory open data (`data.weather.gov.hk`)
 - KMB ETA API (`data.etabus.gov.hk`)
 - Green minibus ETA API (`data.etagmb.gov.hk`)
-- Yahoo Finance chart API for the symbols in `include/stocks.h`
-  (values can be
-  delayed and do not move when the US market is closed)
+- Yahoo Finance chart API for stock/index prices and intraday chart
+  (can be delayed; does not move when the market is closed)
+- Optional Finnhub WebSocket real-time trades for plain US tickers
+  (your own free API key, off by default)
 
 "no service" means no upcoming ETA was returned for that route.
 Page 1 is in Traditional Chinese; pages 2–3 use English/ASCII.

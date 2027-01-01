@@ -1,52 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480" role="img" aria-label="Page 1: Chinese lunar calendar and weather preview">
-  <title>Page 1: Chinese lunar calendar and weather</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480" role="img" aria-label="Page 1: Chinese lunar calendar, clock and weather preview">
+  <title>Page 1: Chinese lunar calendar, clock and weather</title>
   <rect width="480" height="480" fill="#000000"/>
   <g font-family="sans-serif" font-weight="bold">
-    <!-- Header: Gregorian date, weekday, ganzhi year -->
-    <text x="24" y="44" font-size="27" fill="#ffffff">2026-12-31 星期四</text>
-    <text x="456" y="44" font-size="27" fill="#ffe600" text-anchor="end">丙午年</text>
-    <line x1="24" y1="60" x2="456" y2="60" stroke="#666666" stroke-width="1"/>
-
-    <!-- Lunar date -->
-    <text x="240" y="122" font-size="52" fill="#ffffff" text-anchor="middle">農曆冬月廿三</text>
-    <text x="240" y="164" font-size="30" fill="#cccccc" text-anchor="middle">距初一還有8日</text>
-
-    <!-- Solar terms -->
-    <text x="240" y="206" font-size="28" fill="#00e5ff" text-anchor="middle">節氣冬至　下一個小寒 1-5</text>
-    <line x1="24" y1="224" x2="456" y2="224" stroke="#666666" stroke-width="1"/>
-
-    <!-- Weather icon: sun behind cloud with rain -->
-    <g stroke="#ffe600" stroke-width="5" stroke-linecap="round">
-      <line x1="58" y1="238" x2="58" y2="250"/>
-      <line x1="30" y1="254" x2="39" y2="261"/>
-      <line x1="86" y1="254" x2="77" y2="261"/>
-      <line x1="24" y1="282" x2="36" y2="282"/>
-    </g>
-    <circle cx="58" cy="282" r="22" fill="#ffe600"/>
+    <text x="24" y="44" font-size="30" fill="#ffffff">星期五</text>
+    <text x="140" y="44" font-size="30" fill="#ffe600">丙午年</text>
+    <text x="24" y="88" font-size="28" fill="#ffffff">2027-01-01</text>
+    <text x="456" y="88" font-size="34" fill="#ffffff" text-anchor="end">14:15</text>
+    <line x1="24" y1="104" x2="456" y2="104" stroke="#666666" stroke-width="1"/>
+    <text x="240" y="168" font-size="54" fill="#ffffff" text-anchor="middle">農曆冬月廿四</text>
+    <!-- reserved line: festival / 初一十五 / 今日明日節氣 only, blank otherwise -->
+    <line x1="24" y1="238" x2="456" y2="238" stroke="#666666" stroke-width="1"/>
+    <text x="24" y="274" font-size="30" fill="#ffffff">多雲</text>
+    <text x="340" y="274" font-size="30" fill="#00e5ff">濕度</text>
     <g fill="#c9c9c9">
-      <ellipse cx="82" cy="308" rx="42" ry="26"/>
-      <ellipse cx="108" cy="292" rx="30" ry="28"/>
-      <rect x="44" y="300" width="92" height="30" rx="15"/>
+      <ellipse cx="70" cy="322" rx="44" ry="27"/>
+      <ellipse cx="98" cy="305" rx="31" ry="29"/>
+      <rect x="30" y="314" width="96" height="31" rx="15"/>
     </g>
-    <g stroke="#29b6f6" stroke-width="5" stroke-linecap="round">
-      <line x1="62" y1="342" x2="54" y2="358"/>
-      <line x1="92" y1="342" x2="84" y2="358"/>
-      <line x1="122" y1="342" x2="114" y2="358"/>
-    </g>
-
-    <!-- Weather values -->
-    <text x="162" y="282" font-size="34" fill="#ffffff">晴有驟雨</text>
-    <text x="368" y="282" font-size="30" fill="#00e5ff">濕度</text>
-    <text x="162" y="342" font-size="54" fill="#ffe600">20°C</text>
-    <text x="368" y="342" font-size="32" fill="#00e5ff">87%</text>
-
-    <!-- Tomorrow -->
-    <text x="24" y="404" font-size="30" fill="#ffffff">明日 19-23°C　晴有驟雨</text>
-
-    <!-- Footer and page dots -->
-    <text x="24" y="452" font-size="15" font-weight="normal" fill="#888888">Updated - swipe/tap for page</text>
-    <circle cx="226" cy="446" r="6" fill="#ffffff"/>
-    <circle cx="248" cy="446" r="6" fill="none" stroke="#888888" stroke-width="1.5"/>
-    <circle cx="270" cy="446" r="6" fill="none" stroke="#888888" stroke-width="1.5"/>
+    <text x="185" y="360" font-size="46" fill="#ffe600">17C</text>
+    <text x="340" y="360" font-size="28" fill="#00e5ff">55%</text>
+    <text x="128" y="402" font-size="28" fill="#aaaaaa">明日 14-17C 清涼</text>
+    <text x="24" y="456" font-size="17" fill="#888888">Updated - KEY button: next page</text>
+    <circle cx="400" cy="448" r="6" fill="#ffffff"/>
+    <circle cx="424" cy="448" r="6" fill="none" stroke="#888888"/>
+    <circle cx="448" cy="448" r="6" fill="none" stroke="#888888"/>
   </g>
 </svg>

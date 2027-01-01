@@ -1,5 +1,8 @@
 // ============================================================
-// STOCK / INDEX QUOTES - edit this file to change symbols.
+// STOCK / INDEX QUOTES - DEFAULT symbols only (v7).
+// On the device: stock page -> EDIT button -> type code -> OK.
+// Codes entered on the device are saved in NVS and survive reboot;
+// this file only provides the starting list on first boot.
 // No need to touch src/main.cpp. Reflash after editing.
 // ============================================================
 // Each line: { "LABEL", "SYMBOL", decimals }
@@ -13,7 +16,7 @@
 //   decimals = decimal places for the price (0 for big indices,
 //              2 for most stocks/ETFs)
 //
-// Keep at most 3 symbols (MAX_STOCKS): page 3 has 3 large rows.
+// Up to 6 symbols total (device list); defaults below: 3.
 // STOCK_PAGE_TITLE is shown at the top of page 3.
 #pragma once
 
